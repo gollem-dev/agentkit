@@ -122,6 +122,11 @@ func SettleTimeoutForTest(opts ...ServeOption) time.Duration {
 	return newServeConfig(opts).settleTimeout
 }
 
+// StepTimeoutForTest resolves ServeOptions to the step timeout in force.
+func StepTimeoutForTest(opts ...ServeOption) time.Duration {
+	return newServeConfig(opts).stepTimeout
+}
+
 // RunClaimForTest drives an already-claimed Process through runClaim, so a test
 // can assert the ClaimOutcome the kernel reports without racing a Serve loop.
 func (k *Kernel) RunClaimForTest(ctx context.Context, proc *Process, opts ...ServeOption) ClaimOutcome {

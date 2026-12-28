@@ -27,6 +27,7 @@ type serveConfig struct {
 	pollConcurrency    int // soft limit: number of parallel poll (claim) loops.
 	maxConcurrent      int // hard limit: max claims driven at once (poll + eager).
 	settleTimeout      time.Duration
+	stepTimeout        time.Duration
 	retryBackoff       RetryBackoff
 }
 
@@ -57,6 +58,11 @@ func defaultRetryBackoff(attempts int) time.Duration {
 func WithWorkerID(id string) ServeOption { return func(c *serveConfig) { c.workerID = id } }
 
 // WithLease sets the lease duration. Default: 60s.
+//
+// It decides how long another worker waits before taking over a Process whose
+// worker stopped, not how long a transition may run: the worker renews the lease
+// every third of it while a transition is executing. Bound the transition itself
+// with WithStepTimeout. A value <= 0 disables renewal.
 func WithLease(d time.Duration) ServeOption { return func(c *serveConfig) { c.lease = d } }
 
 // WithPollInterval sets the claim poll interval. Default: 500ms.
@@ -97,7 +103,9 @@ func WithMaxStepAttempts(n int) ServeOption { return func(c *serveConfig) { c.ma
 // strategy how far the previous attempt got, whereas a vanished claim tells it
 // nothing — the transition may have run every effect and died before its
 // commit, and a lease-expiry reclaim may overlap a predecessor that is still
-// running. Callers that cannot tolerate duplicated side effects set this to 0.
+// running. A Step that outlives WithStepTimeout without returning is counted here
+// too, because it can only be taken over once its lease lapses. Callers that
+// cannot tolerate duplicated side effects set this to 0.
 //
 // The bound is compared as `UncleanReclaims > n`, matching the
 // `StepAttempts+1 > n` convention: n permits n further attempts after the
@@ -155,6 +163,41 @@ func WithSettleTimeout(d time.Duration) ServeOption {
 // allow around 10s between asking a process to stop and killing it, and a settle
 // is a single row update.
 const defaultSettleTimeout = 5 * time.Second
+
+// WithStepTimeout bounds how long one transition may run before the kernel
+// treats it as unresponsive. Default: 30m, or the lease if that is longer. A
+// value <= 0 restores the default.
+//
+// Reaching it does two things at once. The transition's context expires, so a
+// Step that honours its context returns an error and is retried under
+// WithMaxStepAttempts. The lease also stops being renewed, so a Step that ignores
+// its context is taken over when the lease lapses, under WithMaxUncleanReclaims.
+// A Step that completes anyway is committed as long as nobody has taken over, and
+// charges neither counter. That includes a strategy that records a timed-out tool
+// call as a result for the model and carries on, as strategy/simple does.
+//
+// The default is a ceiling for the abnormal case, not a measured duration: it
+// covers three attempts of ten minutes, which is what gollem's Vertex AI Claude
+// client lets a single Generate spend by default. It is raised to the lease when
+// that is longer, so a lease sized for long transitions does not get cut short.
+//
+// Compatibility: before this option existed nothing bounded a transition, and one
+// longer than 30 minutes completed if no other worker was free to take it over.
+// Its context now expires at the default. Set a larger value if a transition can
+// legitimately run longer; there is no value that means unlimited.
+//
+// To give up on one call sooner, set a deadline on the ctx in a
+// GenerateMiddleware or a ToolCallMiddleware.
+//
+// It cannot stop a goroutine: a Step that never returns keeps its concurrency
+// slot, and keeps Serve from returning, until it does.
+func WithStepTimeout(d time.Duration) ServeOption {
+	return func(c *serveConfig) { c.stepTimeout = d }
+}
+
+// defaultStepTimeout covers three ten-minute attempts, which is what gollem's
+// Vertex AI Claude client allows a single Generate to spend by default.
+const defaultStepTimeout = 30 * time.Minute
 
 // settleMark tags a context produced by withSettleCtx, so a nested call is
 // recognised as the same settle rather than a new budget.
@@ -238,6 +281,11 @@ func newServeConfig(opts []ServeOption) serveConfig {
 	// reached the store — the failure this bound exists to prevent.
 	if cfg.settleTimeout <= 0 {
 		cfg.settleTimeout = defaultSettleTimeout
+	}
+	// Raised to the lease so a caller who sized the lease for a long transition,
+	// which is what it had to cover before renewal existed, is not cut short.
+	if cfg.stepTimeout <= 0 {
+		cfg.stepTimeout = max(defaultStepTimeout, cfg.lease)
 	}
 	// Clamp order matters: the hard limit must be >= 1 first (a zero hard limit
 	// would let no poll loop ever acquire a slot, deadlocking Serve), then the
@@ -745,7 +793,15 @@ func (k *Kernel) driveClaim(ctx context.Context, cfg serveConfig, proc *Process,
 		// The History version this transition starts from. Once its own version is
 		// committed, this one is no longer referenced and the store is told.
 		prevRef := proc.HistoryRef
-		rawState, dec, terr := k.runTransition(ctx, sys, b, proc)
+		rawState, dec, terr := k.runLeased(ctx, cfg, sys, b, proc)
+		if errors.Is(terr, errLeaseLost) {
+			// Someone else owns the row, or it is gone: write nothing and charge
+			// nothing, whatever Step returned. No Apply was attempted, so a version
+			// this attempt saved is certainly unreferenced.
+			discardUncommitted(ctx, b.historyStore, proc.ID, prevRef, sys.sessRef)
+			sys.notifySpawnDone(terr)
+			return ClaimAbandoned
+		}
 		if terr != nil {
 			// This transition did not commit; its buffered children are dropped.
 			sys.notifySpawnDone(terr)
@@ -753,15 +809,6 @@ func (k *Kernel) driveClaim(ctx context.Context, cfg serveConfig, proc *Process,
 		}
 
 		if dec.kind == DecisionDone || dec.kind == DecisionFail {
-			// Persist History before the terminal commit too, so a later
-			// restart/handoff can read the final transcript (ADR-0017, D-D). A save
-			// failure is treated like a transition failure: do not commit, requeue.
-			// No lease fence is needed: a stored version is never rewritten, so a
-			// worker that lost its lease can only add one nobody references.
-			if serr := sys.saveHistory(ctx); serr != nil {
-				sys.notifySpawnDone(serr)
-				return k.failOrRequeue(ctx, cfg, proc, claimToken, serr, sys.runMetrics)
-			}
 			// commitTerminal fires the spawn OnCommit callbacks and eager dispatch
 			// itself (nil on commit, err on abandon). A failure leaves the commit
 			// outcome unknown, which is why nothing is discarded on it and why the
@@ -779,14 +826,6 @@ func (k *Kernel) driveClaim(ctx context.Context, cfg serveConfig, proc *Process,
 			return ClaimFinished
 		}
 
-		// Save before building the commit: buildCommit records the ref this returns
-		// (ADR-0017 — commit is the completion marker, so durable work precedes it).
-		// It does NOT advance the committed baseline; commitHistory does that only
-		// after Apply succeeds, so a conflict retry re-seeds from committed state.
-		if serr := sys.saveHistory(ctx); serr != nil {
-			sys.notifySpawnDone(serr)
-			return k.failOrRequeue(ctx, cfg, proc, claimToken, serr, sys.runMetrics)
-		}
 		cs, cerr := k.buildCommit(ctx, proc, rawState, b.version, sys.seq, dec, sys, cfg)
 		if cerr != nil {
 			// Suspend-without-await, invalid child ref, etc. -> retry path. Nothing
@@ -921,6 +960,177 @@ func (k *Kernel) claimSpecific(ctx context.Context, pid ProcessID, cfg serveConf
 	}
 	c.Rev = proc.Rev + 1
 	return c, true
+}
+
+// errLeaseLost reports that a renewal found the claim no longer owns its row.
+var errLeaseLost = goerr.New("lease lost while the transition was running")
+
+// runLeased runs one transition and saves its History while keeping the claim's
+// lease alive. It returns errLeaseLost, whatever the transition returned, when a
+// renewal found the lease gone.
+//
+// History is saved before every commit, terminal ones included: the commit is
+// the completion marker, so durable work precedes it, and the commit records the
+// ref the save returns (ADR-0017). A save failure is a transition failure. The
+// save does not advance the committed baseline; commitHistory does that only
+// after Apply succeeds, so a conflict retry re-seeds from committed state.
+//
+// The save is under the renewal but not under the step deadline: a Step that
+// completed late has already paid for its effects, so its result is kept if the
+// lease still holds (ADR-0022).
+func (k *Kernel) runLeased(ctx context.Context, cfg serveConfig, sys *syscalls, b StrategyBinding, proc *Process) (raw []byte, dec decision, err error) {
+	renewal := k.startRenewal(ctx, cfg, proc)
+	stepCtx, cancelStep := context.WithTimeout(renewal.ctx, cfg.stepTimeout) // #nosec G118 -- cancelled by sys.endTransition, after the OnCommit callbacks
+	// Not cancelled on return: the OnCommit callbacks run after the commit and may
+	// use the ctx their middleware was given. notifySpawnDone calls this.
+	sys.endTransition = func() {
+		cancelStep()
+		renewal.cancelCtx()
+	}
+	// Deferred so that a panicking HistoryStore cannot leave the row being renewed
+	// by a claim that has ended. Every write to the row happens after this.
+	returned := false
+	defer func() {
+		if renewal.stop() {
+			err = goerr.Wrap(errLeaseLost, "abandon transition", goerr.V("process", proc.ID))
+		}
+		if !returned { // panicking: the claim ends without notifySpawnDone.
+			sys.endTransition()
+		}
+	}()
+
+	raw, dec, err = k.runTransition(stepCtx, sys, b, proc)
+	if err != nil {
+		// ctx is asked too, because a deadline on the Serve context surfaces here
+		// as the same error and is a shutdown rather than a slow Step.
+		if errors.Is(stepCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			err = goerr.Wrap(err, "step timeout exceeded",
+				goerr.V("process", proc.ID), goerr.V("timeout", cfg.stepTimeout))
+		}
+		returned = true
+		return nil, decision{}, err
+	}
+	err = sys.saveHistory(renewal.ctx)
+	returned = true
+	if err != nil {
+		return nil, decision{}, err
+	}
+	return raw, dec, nil
+}
+
+// leaseRenewal keeps one claim's lease alive while a transition runs.
+type leaseRenewal struct {
+	// ctx is the claim context, additionally cancelled when the lease is lost.
+	ctx       context.Context
+	cancelCtx context.CancelFunc
+	stopLoop  context.CancelFunc
+	done      chan struct{}
+	// lost is written before done closes and read only after it. It is not derived
+	// from context.Cause(ctx), which keeps the first cause: a shutdown that came
+	// earlier would hide the loss.
+	lost bool
+}
+
+// startRenewal starts renewing proc's lease every third of it, so one failed
+// renewal still leaves time for another before the lease lapses.
+//
+// The loop drops the claim's cancellation, because a transition asked to stop
+// must not be taken over while it winds down. cfg.stepTimeout is what ends it
+// when the transition never returns.
+func (k *Kernel) startRenewal(ctx context.Context, cfg serveConfig, proc *Process) *leaseRenewal {
+	r := &leaseRenewal{done: make(chan struct{})}
+	r.ctx, r.cancelCtx = context.WithCancel(ctx) // #nosec G118 -- cancelled by sys.endTransition, or on a lost lease
+	loopCtx, stopLoop := context.WithTimeout(context.WithoutCancel(ctx), cfg.stepTimeout)
+	r.stopLoop = stopLoop
+	interval := cfg.lease / 3
+	if interval <= 0 { // no lease to keep; also keeps the loop below from spinning.
+		close(r.done)
+		return r
+	}
+
+	// The first renewal is placed from the row's own expiry rather than from now:
+	// the ToolFactory, or an OnCommit callback of the previous transition, may
+	// already have spent most of the lease.
+	var first time.Duration
+	if proc.LeaseUntil != nil {
+		remaining := proc.LeaseUntil.Sub(k.clock())
+		first = min(interval, max(0, remaining-(cfg.lease-interval)))
+	}
+	pid, token := proc.ID, proc.LeaseToken
+
+	go func() {
+		defer close(r.done)
+		next := time.Now().Add(first)
+		for {
+			sleepOrDone(loopCtx, time.Until(next))
+			if err := loopCtx.Err(); err != nil {
+				if errors.Is(err, context.DeadlineExceeded) {
+					k.logger.Warn("step timeout exceeded; the lease is no longer renewed",
+						"process", pid, "timeout", cfg.stepTimeout)
+				}
+				return
+			}
+			// Counted from the start of this attempt, so an attempt that spends its
+			// whole timeout does not push the next one past the expiry.
+			next = time.Now().Add(interval)
+			lost, err := k.renewOnce(loopCtx, pid, token, cfg.lease, interval)
+			if lost {
+				k.logger.Warn("lease lost while a transition was running", "process", pid, "error", err)
+				r.lost = true
+				r.cancelCtx()
+				return
+			}
+			// A failure caused by stop is not a failed renewal.
+			if err != nil && loopCtx.Err() == nil {
+				k.logger.Warn("lease renewal failed; retrying", "process", pid, "error", err)
+			}
+		}
+	}()
+	return r
+}
+
+// stop ends the renewal, waits for it, and reports whether the lease was lost. A
+// renewal in flight is cancelled rather than waited out. It may still reach the
+// store afterwards, which is harmless: it does not move Rev, and the store
+// rechecks the token and the status. The wait relies on the Repository contract
+// that RenewLease and GetProcess return once their context ends.
+//
+// ctx is left alive; the caller releases it when the transition's outcome has been
+// delivered.
+func (r *leaseRenewal) stop() bool {
+	r.stopLoop()
+	<-r.done
+	return r.lost
+}
+
+// renewOnce makes one attempt to extend the lease. lost is true only when the
+// store proved that this claim no longer owns a running row; any other failure
+// says nothing about ownership and is retried at the next interval.
+//
+// A panic is turned into such a failure. This runs on its own goroutine, where
+// the recovery in runClaim does not reach and a panic would end the program.
+func (k *Kernel) renewOnce(ctx context.Context, pid ProcessID, token string, lease, timeout time.Duration) (lost bool, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			lost, err = false, goerr.New("lease renewal panic", goerr.V("panic", fmt.Sprint(r)))
+		}
+	}()
+	actx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	err = k.repo.RenewLease(actx, pid, token, k.clock().Add(lease))
+	if errors.Is(err, ErrProcessNotFound) {
+		return true, err
+	}
+	if !errors.Is(err, ErrConflict) {
+		return false, err
+	}
+	// The row says whose it is; the conflict alone does not.
+	cur, gerr := k.repo.GetProcess(actx, pid)
+	if gerr != nil {
+		return errors.Is(gerr, ErrProcessNotFound), goerr.Wrap(gerr, "re-read after a refused lease renewal")
+	}
+	return cur.LeaseToken != token || cur.Status != ProcessRunning, err
 }
 
 // runTransition decodes state, runs Step, and encodes the result. Panics are

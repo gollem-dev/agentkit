@@ -2,8 +2,9 @@
 
 ## Summary
 
-Persistence is a single interface, `Repository`, whose write path is one method:
-`Apply(ctx, ChangeSet)`. A `ChangeSet` is a declarative bundle of process rows,
+Persistence is a single interface, `Repository`, whose write path for everything a
+transition or a caller produces is one method: `Apply(ctx, ChangeSet)`. A claim
+and a lease renewal are the two other writes, and touch only claim bookkeeping. A `ChangeSet` is a declarative bundle of process rows,
 await rows, event appends, and write-free `Guards`. The contract asks for data
 semantics only — atomic application of the whole set, and a per-row `Rev`
 compare-and-set — never for a transaction object.
@@ -25,8 +26,8 @@ Firestore, DynamoDB, an in-memory map.
 
 ## Decision
 
-`Repository` has three finder methods, one claim method, two list methods, and
-`Apply`. The full contract:
+`Repository` has three finder methods, one claim method, one lease renewal
+method, two list methods, and `Apply`. The full contract:
 
 1. `Apply` applies the whole `ChangeSet` atomically — all or nothing.
 2. Each row in `cs.Processes` is a `Rev` CAS: stored `Rev` must equal the row's
@@ -71,6 +72,14 @@ Firestore, DynamoDB, an in-memory map.
    one specific `pending` row through an ordinary `Apply`, instead of through
    `ClaimNextProcess`, and still race a poller safely — eager dispatch
    (ADR-0016) does exactly this, with no new SPI method.
+8. `RenewLease` extends `lease_until` of a `running` row whose `lease_token`
+   matches, expired or not, and writes nothing else, `Rev` included, because the
+   transition it protects still has to commit at the `Rev` it read. Any other row
+   is `ErrConflict`, an absent one `ErrProcessNotFound`. It is linearizable with
+   `ClaimNextProcess` and with `Apply` on the same row. A renewal is invisible to
+   a `Rev` comparison, so a claim has to recheck `lease_until` (or hold a row
+   lock) when it writes, and a renewal must not write back a row it read before a
+   concurrent `Apply` (ADR-0022).
 
 Reads deep-copy on the way out: a caller mutating a returned `*Process` must not
 be able to reach stored state.
@@ -103,8 +112,8 @@ conditional write, or a mutex around an immutable snapshot.
   event ordering, claim eligibility (pending with no or a past `WakeAt` /
   waiting past `WakeAt` / expired lease), fresh-token-per-claim, unclean-reclaim counting, attempt-counter
   round-trip, no-double-claim under 100-way concurrency, item 7's mutual
-  linearizability of `ClaimNextProcess` against a racing `Apply`, and
-  deep-copy-on-read. **Run it against any new implementation.**
+  linearizability of `ClaimNextProcess` against a racing `Apply`, item 8's
+  renewal rules and its races against both, and deep-copy-on-read. **Run it against any new implementation.**
 - The kernel must handle `ErrConflict` everywhere it writes. It does, with
   re-read-and-re-decide loops in `Respond`, `Cancel`, `commitFinal`, the worker's
   commit path, and the two orderly exits from a claim (`requeue` and `release`).
@@ -116,7 +125,8 @@ conditional write, or a mutex around an immutable snapshot.
   temp-file → fsync → rename → directory fsync, single process only, enforced by
   a `flock`). Neither is intended for multi-host deployment.
 - Batching is natural: one transition is one `Apply`, and a waiting process
-  costs zero writes.
+  costs zero writes. A transition that outlasts a third of its lease adds one
+  small write per third (ADR-0022).
 
 ## History
 
@@ -127,3 +137,4 @@ conditional write, or a mutex around an immutable snapshot.
 | 2026-07-22 | Added contract item 7: `ClaimNextProcess` and `Apply` are mutually linearizable on the same `Process` row. It belongs here rather than only in ADR-0016 because it is a property of this SPI's `Rev` CAS itself, not of the eager-dispatch feature that first needed it stated explicitly — a third-party `Repository` could otherwise conform to items 1–6 and still let a claim and a racing `Apply` both succeed on one row. |
 | 2026-07-26 | Contract item 4 now gates a `pending` row on `wake_at` as well. The worker has always written a backoff there when requeueing a failed transition, but every implementation treated `pending` as unconditionally claimable — as the contract then said — so the backoff had no effect and a failing Process retried at poll speed. Recorded here because it is the claim predicate a third-party author implements. Source- and API-compatible, but a **behavioural** change to the contract: an implementation that does not follow it keeps its durability guarantees and behaves exactly as it did before, yet loses the retry backoff and the throttle a refusing `ClaimMiddleware` relies on, and no longer passes `repotest`. |
 | 2026-07-26 | `ListEvents` gained an `EventQuery` (exclusive `After` cursor, `Limit` cap), and contract item 6 now requires an implementation to round-trip `Event.ID` verbatim rather than assigning one (ADR-0019). Breaking for existing implementations: a new persisted column and a changed signature. Recorded here because this is the contract a third-party author implements against — an implementation that minted its own ids would satisfy every other item and still resume a caller at the wrong place. |
+| 2026-12-28 | Added `RenewLease` and contract item 8 (ADR-0022), so `Apply` is no longer the only write besides a claim. Breaking for existing implementations: a new method, and a claim that fences on `Rev` alone must also recheck `lease_until`, which only `repotest` detects. |

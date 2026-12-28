@@ -116,7 +116,8 @@ const (
 	// re-submits on, and like ClaimRequeued it is confirmed rather than attempted.
 	ClaimReleased ClaimOutcome = "released"
 	// ClaimAbandoned: this worker walked away without moving the row, because the
-	// lease was gone or a Repository call failed. A later claim recovers it —
+	// lease was gone (a renewal during a transition may be what found that out) or
+	// a Repository call failed. A later claim recovers it —
 	// through the lease expiring, which the next claim counts as an unclean
 	// reclaim (ADR-0015), so a run of these is worth alerting on.
 	ClaimAbandoned ClaimOutcome = "abandoned"
@@ -422,6 +423,11 @@ type SpawnRequest struct {
 	// fn runs after the commit, outside the transition, so a panic in it cannot
 	// become a transition error; it is recovered and logged. A nil fn is
 	// ignored.
+	//
+	// The ctx the handler received is still usable in fn after an ordinary commit,
+	// but has already ended if the worker is shutting down, the lease was lost, or
+	// the step timeout passed. Give I/O that must happen anyway a context of its
+	// own.
 	OnCommit func(fn func(err error))
 
 	input any // the child strategy's I.

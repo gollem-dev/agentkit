@@ -39,6 +39,12 @@ import (
 //     new Rev (a claim finds nothing to claim; an Apply returns ErrConflict).
 //     This is what lets eager dispatch claim a specific pending row via Apply
 //     without a dedicated SPI method, racing a poller's ClaimNextProcess safely.
+//     RenewLease is linearizable with both on the same row. It leaves Rev alone,
+//     so comparing Rev is not enough to detect it: a claim that read an expired
+//     lease must not succeed once a renewal has extended it, which takes a row
+//     lock or a recheck of lease_until as part of the claim's write. Conversely
+//     a renewal must not undo a concurrent Apply, so an implementation that can
+//     only write whole rows has to do its read and write atomically.
 //  5. Uniqueness is maintained: idempotency_key / open Process subject /
 //     (process_id, await_key). An insert violation writes nothing and returns
 //     ErrConflict.
@@ -64,6 +70,21 @@ type Repository interface {
 	// runnable now, whereas a waiting row without one is waiting for a response
 	// and must never wake by itself.
 	ClaimNextProcess(ctx context.Context, workerID string, leaseUntil time.Time, now time.Time) (*Process, error)
+
+	// RenewLease extends the lease of a running Process, only while the stored
+	// lease_token equals leaseToken. It writes lease_until alone and does not
+	// advance Rev: a renewal happens while a transition is running, and moving Rev
+	// would make that transition's own commit conflict. A row that is not running,
+	// or that names another token, is left untouched and returns ErrConflict.
+	// Absent -> ErrProcessNotFound.
+	//
+	// An expired lease is still renewable. While the token matches, nobody has
+	// taken the row over.
+	//
+	// It must return promptly once ctx ends, and so must GetProcess, which follows a
+	// refused renewal: the worker waits for a renewal in flight before it commits
+	// the transition.
+	RenewLease(ctx context.Context, pid ProcessID, leaseToken string, leaseUntil time.Time) error
 
 	// ListAwaits returns all awaits of a Process.
 	ListAwaits(ctx context.Context, pid ProcessID) ([]*Await, error)

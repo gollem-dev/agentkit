@@ -104,8 +104,9 @@ That is the whole list.
   state;
 - the LLM and tool calls it already made may run again (an LLM re-charge is
   accepted), and the re-run may take a different path;
-- once a lease expires, the run can be claimed again while the original worker
-  is still alive, so two workers may execute the same transition. Only one of
+- a worker renews its lease while a transition runs, but one that cannot (a long
+  pause, a store outage) or whose `Step` outlives `WithStepTimeout` can be taken
+  over while still alive, so two workers may execute the same transition. Only one of
   them can commit: a fresh `LeaseToken` per claim and a `Rev` compare-and-set
   fence out the worker that lost its lease.
 

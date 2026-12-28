@@ -68,6 +68,15 @@ matters ([ADR-0003](adr/0003-at-least-once-replay-no-effect-journal.md)).
 If a side effect genuinely cannot be made idempotent, keep it out of the same
 transition as the decision that triggers it — checkpoint the intent, then act.
 
+## Honour `ctx`
+
+Pass `ctx` to every call `Run` makes. It expires when the transition reaches
+`WithStepTimeout`, and it is cancelled when the worker shuts down or finds that
+another one took the Process over. A tool that ignores it can keep running
+alongside its replacement, holds a concurrency slot, and keeps `Serve` from
+returning. See [getting-started.md](getting-started.md#bounding-one-transition)
+for setting a shorter deadline.
+
 ## Authorization goes inside `Run`
 
 There is no approval gate in the kernel. A strategy can suspend on a question to

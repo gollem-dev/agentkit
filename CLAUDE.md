@@ -45,7 +45,10 @@ a new idea:
 5. **One transition is one `Apply`.** State, awaits, events, spawned children and
    metrics commit together. A second write to close a window is a design smell —
    fold it into the change set. →
-   [ADR-0009](docs/adr/0009-child-processes-committed-atomically.md)
+   [ADR-0009](docs/adr/0009-child-processes-committed-atomically.md). Renewing
+   the lease while a transition runs is not such a write: it carries nothing the
+   transition produced and leaves `Rev` alone. →
+   [ADR-0022](docs/adr/0022-a-running-transition-renews-its-lease.md)
 6. **No vocabulary the kernel does not interpret.** No tenancy, no scope keys, no
    capability lists, no tool-selection language. A type with no specification
    behind it is a footgun. → [ADR-0011](docs/adr/0011-kernel-has-no-tenancy.md)

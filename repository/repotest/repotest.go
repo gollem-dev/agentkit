@@ -834,6 +834,154 @@ func Run(t *testing.T, factory func(t *testing.T) agentkit.Repository) {
 		}
 	})
 
+	// mkRunning inserts a running row that holds token under the given lease.
+	mkRunning := func(t *testing.T, repo agentkit.Repository, token string, leaseUntil time.Time) *agentkit.Process {
+		t.Helper()
+		p := mkProc(newPID())
+		p.Status = agentkit.ProcessRunning
+		p.LeaseOwner = "w"
+		p.LeaseToken = token
+		p.LeaseUntil = &leaseUntil
+		gt.NoError(t, repo.Apply(ctx, agentkit.ChangeSet{Processes: []*agentkit.Process{p}}))
+		got, err := repo.GetProcess(ctx, p.ID)
+		gt.NoError(t, err)
+		return got
+	}
+
+	t.Run("RenewLeaseExtendsOnlyTheLease", func(t *testing.T) {
+		repo := factory(t)
+		now := time.Now().Truncate(time.Millisecond)
+		before := mkRunning(t, repo, uniqueStr("tok"), now.Add(time.Minute))
+		until := now.Add(time.Hour)
+		gt.NoError(t, repo.RenewLease(ctx, before.ID, before.LeaseToken, until))
+
+		after, err := repo.GetProcess(ctx, before.ID)
+		gt.NoError(t, err)
+		gt.Bool(t, after.LeaseUntil.Equal(until)).True()
+		// Rev above all: advancing it would make the running transition's own
+		// commit conflict.
+		gt.Value(t, after.Rev).Equal(before.Rev)
+		after.LeaseUntil = before.LeaseUntil
+		gt.Value(t, after).Equal(before)
+
+		// The renewed row is fenced past its original expiry.
+		c, err := repo.ClaimNextProcess(ctx, "w2", until.Add(time.Hour), now.Add(30*time.Minute))
+		gt.NoError(t, err)
+		gt.Nil(t, c)
+	})
+
+	t.Run("RenewLeaseAcceptsAnExpiredLease", func(t *testing.T) {
+		repo := factory(t)
+		now := time.Now()
+		p := mkRunning(t, repo, uniqueStr("tok"), now.Add(-time.Minute))
+		gt.NoError(t, repo.RenewLease(ctx, p.ID, p.LeaseToken, now.Add(time.Hour)))
+		c, err := repo.ClaimNextProcess(ctx, "w2", now.Add(time.Hour), now)
+		gt.NoError(t, err)
+		gt.Nil(t, c)
+	})
+
+	t.Run("RenewLeaseRefusesARowItDoesNotHold", func(t *testing.T) {
+		repo := factory(t)
+		until := time.Now().Add(time.Hour)
+		refused := func(p *agentkit.Process, token string) {
+			t.Helper()
+			gt.Error(t, repo.RenewLease(ctx, p.ID, token, until)).Is(agentkit.ErrConflict)
+			after, err := repo.GetProcess(ctx, p.ID)
+			gt.NoError(t, err)
+			gt.Value(t, after).Equal(p)
+		}
+		refused(mkRunning(t, repo, uniqueStr("tok"), time.Now().Add(time.Minute)), "another-token")
+
+		// A row keeps its token when it leaves running, so the token alone must not
+		// be enough.
+		for _, st := range []agentkit.ProcessStatus{
+			agentkit.ProcessPending, agentkit.ProcessWaiting,
+			agentkit.ProcessSucceeded, agentkit.ProcessFailed, agentkit.ProcessCancelled,
+		} {
+			p := mkRunning(t, repo, uniqueStr("tok"), time.Now().Add(time.Minute))
+			p.Status = st
+			p.LeaseUntil = nil
+			gt.NoError(t, repo.Apply(ctx, agentkit.ChangeSet{Processes: []*agentkit.Process{p}}))
+			settled, err := repo.GetProcess(ctx, p.ID)
+			gt.NoError(t, err)
+			refused(settled, settled.LeaseToken)
+		}
+
+		gt.Error(t, repo.RenewLease(ctx, newPID(), "tok", until)).Is(agentkit.ErrProcessNotFound)
+	})
+
+	// race runs both functions from one start barrier.
+	race := func(a, b func()) {
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for _, f := range []func(){a, b} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				f()
+			}()
+		}
+		close(start)
+		wg.Wait()
+	}
+
+	// A renewal does not move Rev, so a claim that only compares Rev passes every
+	// other test here and still takes over a lease that was just extended.
+	t.Run("RenewLeaseVsClaimLinearizable", func(t *testing.T) {
+		repo := factory(t)
+		for range 50 {
+			now := time.Now()
+			until := now.Add(time.Hour)
+			p := mkRunning(t, repo, uniqueStr("tok"), now.Add(-time.Minute))
+			var claimed *agentkit.Process
+			var claimErr, renewErr error
+			race(
+				func() { claimed, claimErr = repo.ClaimNextProcess(ctx, "w2", until, now) },
+				func() { renewErr = repo.RenewLease(ctx, p.ID, p.LeaseToken, until) },
+			)
+			gt.NoError(t, claimErr)
+			final, err := repo.GetProcess(ctx, p.ID)
+			gt.NoError(t, err)
+			if renewErr == nil {
+				gt.Nil(t, claimed)
+				gt.Value(t, final.LeaseToken).Equal(p.LeaseToken)
+				gt.Value(t, final.Rev).Equal(p.Rev)
+			} else {
+				gt.Error(t, renewErr).Is(agentkit.ErrConflict)
+				gt.NotNil(t, claimed)
+				gt.Value(t, final.LeaseToken).Equal(claimed.LeaseToken)
+				gt.Value(t, final.Rev).Equal(p.Rev + 1)
+			}
+		}
+	})
+
+	// An implementation that renews by rewriting the row it read earlier would
+	// undo the other write — a Cancel, in practice.
+	t.Run("RenewLeaseVsApplyKeepsTheApply", func(t *testing.T) {
+		repo := factory(t)
+		for range 50 {
+			now := time.Now()
+			p := mkRunning(t, repo, uniqueStr("tok"), now.Add(time.Minute))
+			upd, err := repo.GetProcess(ctx, p.ID)
+			gt.NoError(t, err)
+			upd.CancelRequested = true
+			upd.CancelReason = "stop"
+			var applyErr, renewErr error
+			race(
+				func() { applyErr = repo.Apply(ctx, agentkit.ChangeSet{Processes: []*agentkit.Process{upd}}) },
+				func() { renewErr = repo.RenewLease(ctx, p.ID, p.LeaseToken, now.Add(time.Hour)) },
+			)
+			gt.NoError(t, applyErr) // a renewal never makes a commit conflict.
+			gt.NoError(t, renewErr)
+			final, err := repo.GetProcess(ctx, p.ID)
+			gt.NoError(t, err)
+			gt.Bool(t, final.CancelRequested).True()
+			gt.Value(t, final.CancelReason).Equal("stop")
+			gt.Value(t, final.Rev).Equal(p.Rev + 1)
+		}
+	})
+
 	t.Run("DeepCopyProcess", func(t *testing.T) {
 		repo := factory(t)
 		pid := newPID()

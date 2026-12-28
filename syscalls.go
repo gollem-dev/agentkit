@@ -360,6 +360,11 @@ type syscalls struct {
 	pendingChildren  []*Process    // SpawnChild children (atomic insert on commit, D48).
 	pendingEvents    []*Event      // Emit / await.created.
 	pendingSpawnDone []func(error) // SpawnRequest.OnCommit callbacks (called by the worker after commit, #8).
+
+	// endTransition releases the context the transition ran under. It is held until
+	// the OnCommit callbacks have run, because they may use the ctx their middleware
+	// was given. nil until the worker starts the transition.
+	endTransition func()
 }
 
 func newSyscalls(k *Kernel, proc *Process, tools []gollem.Tool, hist *historyState, limiter Limiter, limit LimitDecision) *syscalls {
@@ -417,11 +422,15 @@ func (s *syscalls) meter(ctx context.Context, m Metrics) {
 // notifySpawnDone calls every buffered OnCommit callback exactly once
 // with the transition outcome (nil = the child was committed; non-nil = the
 // transition did not commit), then clears them so a retry does not double-fire.
+// It is the last thing that may use the transition's context, so it releases it.
 func (s *syscalls) notifySpawnDone(err error) {
 	for _, done := range s.pendingSpawnDone {
 		done(err)
 	}
 	s.pendingSpawnDone = nil
+	if s.endTransition != nil {
+		s.endTransition()
+	}
 }
 
 func (s *syscalls) Attempt() AttemptInfo {

@@ -269,7 +269,7 @@ process off `running`; only an abandon leaves it to lapse:
 | `Done` / `Fail`, or the kernel finalizing it | `finished` | terminal, lease cleared |
 | step budget spent | `released` | `release` returns it to `pending`, lease cleared |
 | an error, a refused claim, or a settle after an unknown commit | `requeued` | `requeue` to `pending` with a backoff, lease cleared |
-| the row names another `LeaseToken`, or the settle itself failed | `abandoned` | nothing written; a later claim recovers the row |
+| the row names another `LeaseToken`, a renewal found the lease lost, or the settle itself failed | `abandoned` | nothing written; a later claim recovers the row |
 
 That table is why a `running` row with a lapsed lease means something specific:
 no orderly ending leaves one behind, so encountering one means the previous
@@ -300,28 +300,42 @@ repeated restarts cannot exhaust a Process's retry budget
 
 ## The lease is not a timeout
 
-A lease does not limit how long a transition may take. Nothing is cancelled when
-it expires, and no error is raised. It answers one question only:
+A lease does not limit how long a transition may take; the step timeout does.
+Expiry by itself cancels nothing and raises no error. It answers one question
+only:
 
 > from when may another worker assume this one is dead?
 
-A worker whose lease lapses keeps running. It discovers it lost only at its next
-fence check, or when its `Apply` conflicts and the stored `LeaseToken` is no
-longer its own — and then it discards its work
-([consistency-model.md](consistency-model.md)). So a lease that is too short does
-not produce a failure; it produces **a second execution of the same transition**,
-which is the at-least-once model showing through
+**A worker keeps renewing it**, on every commit and every third of the lease while
+a transition runs. The second goes through `RenewLease`, which leaves `Rev` alone
+so the running transition can still commit
+([ADR-0022](../adr/0022-a-running-transition-renews-its-lease.md)). What a lease
+has to cover is therefore a gap in renewing, not a slow model.
+
+Renewal covers the transition and its History save. Outside that span (the
+`ToolFactory`, a `ClaimMiddleware`, the boundary `Limit`) the lease only runs
+down.
+
+A worker whose lease lapses anyway keeps running until it learns that someone took
+over: at a renewal, which cancels the transition, at a fence check, or when its
+`Apply` conflicts and the stored `LeaseToken` is no longer its own. Either way it
+discards its work ([consistency-model.md](consistency-model.md)). A lost lease
+does not produce a failure; it produces **a second execution of the same
+transition**, which is the at-least-once model showing through
 ([execution-model.md](../execution-model.md)).
 
-**The lease is renewed on every commit**, not once per claim. A claim runs up to
-`WithMaxStepsPerClaim` transitions, and each committed one pushes the expiry out
-again. The window a lease has to cover is therefore *one transition*, not the
-whole run.
+**The step timeout is what ends an unresponsive transition.** When it is reached
+the kernel expires the transition's context and stops renewing, and what follows
+depends on `Step`:
 
-**There is no heartbeat inside a transition.** Nothing extends the lease while
-`Step` is executing, so a single `Generate` that outlives the lease will be
-reclaimed underneath the worker running it. Size the lease against the slowest
-single transition — one `Generate` plus that round's tool calls — with margin.
+| `Step` | What ends the attempt | Bounded by |
+|---|---|---|
+| returns an error | an ordinary requeue | the step attempt limit |
+| completes anyway | its commit, if nobody has taken over | — |
+| never returns | a takeover once the lease lapses | the unclean reclaim limit |
+
+The last row is also what lets a `Cancel` land on a `Step` that ignores its
+context: the claim that takes over finalizes it.
 
 `LeaseUntil` is the expiry; `LeaseToken` is the fence identity and the thing
 every correctness check compares. `LeaseOwner` is diagnostic only and must never
@@ -340,9 +354,11 @@ re-read the process
                              └─ no  → finalize as cancelled
 Limit check                → failed(limit_exceeded) if it stops; otherwise its
                              verdict seeds Syscalls.LimitStatus()
+start renewing the lease   → a lost lease cancels the transition → abandon
 DecodeState(version, bytes)
 Step(ctx, sys, state)      → new state, Decision
 EncodeState(state)
+save History, stop renewing
 build the ChangeSet
 Apply
   ├─ ok        → next transition, or suspend, or return
@@ -412,7 +428,8 @@ rebases its `Rev`. See [consistency-model.md](consistency-model.md).
 without consuming an attempt, since the fault is not the strategy's.
 
 **Unclean reclaims** — the claim itself vanished. The worker died, or its lease
-lapsed while it was still running, and another worker took the row over. Nothing
+lapsed while it was still running (it could not renew, or `Step` outlived its
+timeout), and another worker took the row over. Nothing
 went through `requeue`, so `StepAttempts` does not move; `ClaimNextProcess`
 increments `UncleanReclaims` instead, and the worker refuses to start a
 transition once it exceeds `WithMaxUncleanReclaims` (default 3), terminating as

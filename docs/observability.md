@@ -118,8 +118,9 @@ The cap bounds what the parent goes on to do, not what its subtree already did.
 `Limit` is a **budget veto, not admission control**: it answers "may this
 continue", and has no way to wait. Do not block in it for a rate-limit token —
 it runs on the transition hot path while the claim holds its lease, so waiting
-there turns a throttle into a lease expiry and an unclean reclaim. Work that has
-to wait belongs behind a timer await.
+there spends the step timeout and a concurrency slot, and at a transition
+boundary, where the lease is not being renewed, it turns a throttle into a lease
+expiry and an unclean reclaim. Work that has to wait belongs behind a timer await.
 
 A panic in `Limit` does not take the worker down. At the transition boundary it
 becomes a transition error and goes down the ordinary retry path, ending as
@@ -130,7 +131,9 @@ to. A process whose claims keep dying mid-transition finalizes as `failed` with
 `FailureUncleanReclaim` once it exceeds `WithMaxUncleanReclaims`. Read that code
 as a signal about your workers rather than about the strategy: `retry_exhausted`
 means a strategy kept returning errors, whereas `unclean_reclaim` means the
-worker running it kept disappearing
+worker running it kept disappearing, or a `Step` kept running past
+`WithStepTimeout` without returning (the worker logs a warning when it stops
+renewing for that reason)
 ([ADR-0015](adr/0015-unclean-reclaims-are-counted-and-bounded.md)).
 
 Because it is code and not a table, policies that a static limit table cannot
@@ -163,7 +166,7 @@ attempt:
   that consumes a token or charges a quota over-charges and then refuses work
   nobody performed.
 - **Cheap and non-blocking.** It is on the hot path and the claim holds its lease
-  throughout. Waiting turns a throttle into a lease expiry.
+  throughout. Waiting turns a throttle into a step timeout or a lease expiry.
 
 ## Telling the agent the budget is running out
 
@@ -508,7 +511,10 @@ itself: child creation is buffered into the transition commit (ADR-0009), so
 whether the child exists is only known later. `fn` is called once with that
 outcome — `nil` when the transition committed, non-nil otherwise. Its scope is
 the *transition*, not the child, and it runs after the commit, outside it, so a
-panic in it is recovered and logged rather than becoming a transition error.
+panic in it is recovered and logged rather than becoming a transition error. The
+`ctx` the middleware received has already ended if the worker is shutting down,
+the lease was lost, or the step timeout passed; give I/O that must happen anyway a
+context of its own.
 
 ### Which model a generate ran against
 
