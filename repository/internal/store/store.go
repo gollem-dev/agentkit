@@ -272,6 +272,28 @@ func (s *State) ClaimNext(workerID string, leaseUntil, now time.Time) (*agentkit
 	return cloneProcess(np), next, nil
 }
 
+// RenewLease returns the next State with the lease of pid extended to leaseUntil.
+// Rev and UpdatedAt are left alone. A row that is not running or names another
+// token is ErrConflict; an absent one is ErrProcessNotFound.
+func (s *State) RenewLease(pid agentkit.ProcessID, leaseToken string, leaseUntil time.Time) (*State, error) {
+	p, ok := s.procs[pid]
+	if !ok {
+		return nil, goerr.Wrap(agentkit.ErrProcessNotFound, "process not found", goerr.V("process_id", pid))
+	}
+	if p.Status != agentkit.ProcessRunning || p.LeaseToken != leaseToken {
+		return nil, goerr.Wrap(agentkit.ErrConflict, "lease not held",
+			goerr.V("process_id", pid), goerr.V("status", p.Status))
+	}
+	next := s.shallowClone()
+	np := cloneProcess(p)
+	np.LeaseUntil = &leaseUntil
+	next.procs[pid] = np
+	if err := next.rebuildIndexes(); err != nil {
+		return nil, err
+	}
+	return next, nil
+}
+
 // claimKind reports why a Process is claimable. The reason is named where it is
 // decided so that a future claimable status cannot silently be counted as clean.
 type claimKind int

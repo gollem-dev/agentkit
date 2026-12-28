@@ -64,6 +64,18 @@ func (r *Repository) ClaimNextProcess(ctx context.Context, workerID string, leas
 	return claimed, nil
 }
 
+// RenewLease extends the lease of a running Process that still holds leaseToken.
+func (r *Repository) RenewLease(ctx context.Context, pid agentkit.ProcessID, leaseToken string, leaseUntil time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	next, err := r.state.RenewLease(pid, leaseToken, leaseUntil)
+	if err != nil {
+		return err
+	}
+	r.state = next
+	return nil
+}
+
 // ListAwaits returns all awaits of a Process.
 func (r *Repository) ListAwaits(ctx context.Context, pid agentkit.ProcessID) ([]*agentkit.Await, error) {
 	r.mu.Lock()

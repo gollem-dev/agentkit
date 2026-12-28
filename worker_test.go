@@ -4351,3 +4351,449 @@ func TestChildCancelFailureDoesNotFailTheParentCancel(t *testing.T) {
 	gt.Value(t, cp.CancelReason).Equal("stop")
 	gt.Value(t, spins.Load()).Equal(int32(0))
 }
+
+// --- lease renewal and the step timeout ---
+
+// renewRepo observes RenewLease and lets a test decide what each call returns.
+// active counts calls in flight, which is how a test sees that no renewal
+// outlives its claim.
+type renewRepo struct {
+	agentkit.Repository
+	calls  atomic.Int64
+	active atomic.Int64
+	// before runs ahead of the inner call; a non-nil error replaces it.
+	before func(ctx context.Context, n int64) error
+}
+
+func (r *renewRepo) RenewLease(ctx context.Context, pid agentkit.ProcessID, token string, until time.Time) error {
+	n := r.calls.Add(1)
+	r.active.Add(1)
+	defer r.active.Add(-1)
+	if r.before != nil {
+		if err := r.before(ctx, n); err != nil {
+			return err
+		}
+	}
+	return r.Repository.RenewLease(ctx, pid, token, until)
+}
+
+// setupRenew registers step over a renewRepo and spawns one Process.
+func setupRenew(t *testing.T, step stepFn, before func(ctx context.Context, n int64) error, kopts ...agentkit.KernelOption) (*agentkit.Kernel, *renewRepo, agentkit.ProcessID) {
+	t.Helper()
+	repo := &renewRepo{Repository: memory.New(), before: before}
+	reg := agentkit.NewRegistry()
+	ag, err := agentkit.Register(reg, "main", 1, &scriptStrategy{step: step})
+	gt.NoError(t, err)
+	model, _ := mockLLM(textResponse("x"))
+	k, err := agentkit.New(repo, model, reg, kopts...)
+	gt.NoError(t, err)
+	pid, err := ag.Spawn(context.Background(), k, scriptInput{Seed: "s"})
+	gt.NoError(t, err)
+	return k, repo, pid
+}
+
+// claimWithLease claims pid the way a worker with that lease would.
+func claimWithLease(t *testing.T, repo agentkit.Repository, pid agentkit.ProcessID, lease time.Duration) *agentkit.Process {
+	t.Helper()
+	now := time.Now()
+	p, err := repo.ClaimNextProcess(context.Background(), "w", now.Add(lease), now)
+	gt.NoError(t, err)
+	gt.NotNil(t, p)
+	gt.Value(t, p.ID).Equal(pid)
+	return p
+}
+
+// takeOver makes pid's row name another claim.
+func takeOver(t *testing.T, repo agentkit.Repository, pid agentkit.ProcessID) *agentkit.Process {
+	t.Helper()
+	p := mustGet(t, repo, pid)
+	until := time.Now().Add(time.Hour)
+	p.LeaseToken = "another-claim"
+	p.LeaseUntil = &until
+	gt.NoError(t, repo.Apply(context.Background(), agentkit.ChangeSet{Processes: []*agentkit.Process{p}}))
+	return mustGet(t, repo, pid)
+}
+
+// stepFor is a Step that takes d, or less if its context ends first.
+func stepFor(d time.Duration, runs *atomic.Int64) stepFn {
+	return func(ctx context.Context, _ agentkit.Syscalls, st scriptState) (scriptState, agentkit.Decision[[]byte], error) {
+		runs.Add(1)
+		select {
+		case <-ctx.Done():
+			return st, agentkit.Decision[[]byte]{}, ctx.Err()
+		case <-time.After(d):
+			return st, agentkit.Done([]byte("done")), nil
+		}
+	}
+}
+
+// A Step longer than its lease runs once and commits, with idle poll loops
+// standing by to take it over, including when some renewals fail.
+func TestLeaseIsRenewedWhileStepRuns(t *testing.T) {
+	const lease = 900 * time.Millisecond
+	type testCase struct {
+		before func(ctx context.Context, n int64) error
+	}
+	runTest := func(tc testCase) func(t *testing.T) {
+		return func(t *testing.T) {
+			t.Parallel()
+			var runs atomic.Int64
+			k, repo, pid := setupRenew(t, stepFor(2*lease, &runs), tc.before)
+			p := serveUntil(t, k, repo, pid, 10*time.Second, isTerminal,
+				agentkit.WithLease(lease), agentkit.WithPollConcurrency(4))
+			gt.Value(t, p.Status).Equal(agentkit.ProcessSucceeded)
+			gt.Value(t, runs.Load()).Equal(int64(1))
+			gt.Value(t, p.UncleanReclaims).Equal(0)
+			gt.Number(t, repo.calls.Load()).GreaterOrEqual(int64(3))
+		}
+	}
+	t.Run("every renewal succeeds", runTest(testCase{}))
+	t.Run("a failed renewal is retried", runTest(testCase{before: func(_ context.Context, n int64) error {
+		if n%2 == 1 {
+			return gollemErr("store unavailable")
+		}
+		return nil
+	}}))
+	t.Run("a panicking renewal is retried", runTest(testCase{before: func(_ context.Context, n int64) error {
+		if n == 1 {
+			panic("store bug")
+		}
+		return nil
+	}}))
+	// The conflict alone does not prove the lease is gone; the row does.
+	t.Run("a conflict on a row still held is retried", runTest(testCase{before: func(_ context.Context, n int64) error {
+		if n == 1 {
+			return agentkit.ErrConflict
+		}
+		return nil
+	}}))
+}
+
+// The first renewal is placed from the row's expiry, so lease time spent before
+// the transition does not let it lapse.
+func TestFirstRenewalAccountsForTimeAlreadySpent(t *testing.T) {
+	t.Parallel()
+	const lease = 3 * time.Second
+	renewed := make(chan struct{})
+	var once sync.Once
+	step := func(ctx context.Context, _ agentkit.Syscalls, st scriptState) (scriptState, agentkit.Decision[[]byte], error) {
+		select {
+		case <-renewed:
+			return st, agentkit.Done([]byte("done")), nil
+		case <-time.After(lease / 6):
+			return st, agentkit.Fail[[]byte]("test", "not renewed in time"), nil
+		}
+	}
+	k, repo, pid := setupRenew(t, step, func(context.Context, int64) error {
+		once.Do(func() { close(renewed) })
+		return nil
+	})
+	// What a slow ToolFactory leaves: a sixth of the lease.
+	proc := claimWithLease(t, repo, pid, lease/6)
+	gt.Value(t, k.RunClaimForTest(context.Background(), proc, agentkit.WithLease(lease))).Equal(agentkit.ClaimFinished)
+	gt.Value(t, mustGet(t, repo, pid).Status).Equal(agentkit.ProcessSucceeded)
+}
+
+func TestNoRenewalWithoutALease(t *testing.T) {
+	t.Parallel()
+	var runs atomic.Int64
+	k, repo, pid := setupRenew(t, stepFor(20*time.Millisecond, &runs), nil)
+	proc := claimWithLease(t, repo, pid, time.Hour)
+	gt.Value(t, k.RunClaimForTest(context.Background(), proc, agentkit.WithLease(0))).Equal(agentkit.ClaimFinished)
+	gt.Value(t, repo.calls.Load()).Equal(int64(0))
+}
+
+// Losing the lease mid-transition cancels the Step and leaves the row exactly as
+// the other owner has it — whatever the Step then returns, and even when a
+// shutdown came first and already cancelled the context.
+func TestLosingTheLeaseAbandonsTheTransition(t *testing.T) {
+	const lease = 150 * time.Millisecond
+	type testCase struct {
+		finish   bool // Step reports success after its context ends.
+		shutdown bool // the claim context is cancelled before the loss.
+	}
+	runTest := func(tc testCase) func(t *testing.T) {
+		return func(t *testing.T) {
+			t.Parallel()
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			step := func(ctx context.Context, _ agentkit.Syscalls, st scriptState) (scriptState, agentkit.Decision[[]byte], error) {
+				close(entered)
+				<-ctx.Done()
+				if tc.shutdown {
+					<-release
+				}
+				if tc.finish {
+					return st, agentkit.Done([]byte("late")), nil
+				}
+				return st, agentkit.Decision[[]byte]{}, ctx.Err()
+			}
+			k, repo, pid := setupRenew(t, step, nil)
+			proc := claimWithLease(t, repo, pid, lease)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			out := make(chan agentkit.ClaimOutcome, 1)
+			go func() { out <- k.RunClaimForTest(ctx, proc, agentkit.WithLease(lease)) }()
+			<-entered
+			if tc.shutdown {
+				cancel()
+			}
+			owned := takeOver(t, repo, pid)
+			if tc.shutdown {
+				n := repo.calls.Load()
+				for deadline := time.Now().Add(5 * time.Second); repo.calls.Load() == n && time.Now().Before(deadline); {
+					time.Sleep(time.Millisecond)
+				}
+				gt.Number(t, repo.calls.Load()).Greater(n) // renewal outlives the shutdown.
+				close(release)
+			}
+			gt.Value(t, <-out).Equal(agentkit.ClaimAbandoned)
+			gt.Value(t, mustGet(t, repo, pid)).Equal(owned)
+		}
+	}
+	t.Run("step returns the cancellation", runTest(testCase{}))
+	t.Run("step finishes anyway", runTest(testCase{finish: true}))
+	t.Run("after a shutdown", runTest(testCase{shutdown: true}))
+}
+
+// A row that is gone cannot name a token, and is lost all the same.
+func TestRenewalOfAMissingRowAbandonsTheTransition(t *testing.T) {
+	t.Parallel()
+	var runs atomic.Int64
+	k, repo, pid := setupRenew(t, stepFor(time.Hour, &runs), func(context.Context, int64) error {
+		return agentkit.ErrProcessNotFound
+	})
+	proc := claimWithLease(t, repo, pid, 60*time.Millisecond)
+	before := mustGet(t, repo, pid)
+	gt.Value(t, k.RunClaimForTest(context.Background(), proc, agentkit.WithLease(60*time.Millisecond))).Equal(agentkit.ClaimAbandoned)
+	gt.Value(t, mustGet(t, repo, pid)).Equal(before)
+}
+
+// saveHookStore runs a hook inside Save and records what was discarded.
+type saveHookStore struct {
+	agentkit.HistoryStore
+	onSave    func(ctx context.Context)
+	saved     agentkit.HistoryRef
+	discarded []agentkit.HistoryRef
+}
+
+func (s *saveHookStore) Save(ctx context.Context, pid agentkit.ProcessID, h *gollem.History) (agentkit.HistoryRef, error) {
+	ref, err := s.HistoryStore.Save(ctx, pid, h)
+	s.saved = ref
+	s.onSave(ctx)
+	return ref, err
+}
+
+func (s *saveHookStore) Discard(ctx context.Context, pid agentkit.ProcessID, ref agentkit.HistoryRef) {
+	s.discarded = append(s.discarded, ref)
+	s.HistoryStore.Discard(ctx, pid, ref)
+}
+
+// The save is covered by the renewal too. Losing the lease there releases the
+// version nobody will reference and tells the spawn callbacks nothing committed.
+func TestLosingTheLeaseDuringTheHistorySave(t *testing.T) {
+	t.Parallel()
+	const lease = 60 * time.Millisecond
+	ctx := context.Background()
+	var pid agentkit.ProcessID
+	var repo agentkit.Repository
+	var owned *agentkit.Process
+	hs := &saveHookStore{HistoryStore: histmem.New(), onSave: func(c context.Context) {
+		owned = takeOver(t, repo, pid)
+		<-c.Done()
+	}}
+	var ag agentkit.Agent[scriptInput]
+	step := func(c context.Context, sys agentkit.Syscalls, st scriptState) (scriptState, agentkit.Decision[[]byte], error) {
+		if _, err := sys.Session().Generate(c, []gollem.Input{gollem.Text("hi")}); err != nil {
+			return st, agentkit.Decision[[]byte]{}, err
+		}
+		if _, err := ag.SpawnChild(c, sys, scriptInput{Seed: "child"}); err != nil {
+			return st, agentkit.Decision[[]byte]{}, err
+		}
+		return st, agentkit.Done([]byte("done")), nil
+	}
+	var notified []error
+	mw := func(next agentkit.SpawnHandler) agentkit.SpawnHandler {
+		return func(c context.Context, req *agentkit.SpawnRequest) (agentkit.ProcessID, error) {
+			req.OnCommit(func(err error) { notified = append(notified, err) })
+			return next(c, req)
+		}
+	}
+	model, _ := mockLLM(textResponse("x"))
+	var k *agentkit.Kernel
+	k, repo, ag = registerWithHistory(t, step, model, hs, agentkit.WithSpawnMiddleware(mw))
+	pid, err := ag.Spawn(ctx, k, scriptInput{Seed: "s"})
+	gt.NoError(t, err)
+
+	proc := claimWithLease(t, repo, pid, lease)
+	gt.Value(t, k.RunClaimForTest(ctx, proc, agentkit.WithLease(lease))).Equal(agentkit.ClaimAbandoned)
+	gt.Value(t, mustGet(t, repo, pid)).Equal(owned)
+	gt.Array(t, hs.discarded).Equal([]agentkit.HistoryRef{hs.saved})
+	gt.Array(t, notified).Length(1)
+	gt.Error(t, notified[0])
+}
+
+// A Cancel landing between renewals survives them.
+func TestCancelSurvivesRenewal(t *testing.T) {
+	t.Parallel()
+	const lease = 90 * time.Millisecond
+	ctx := context.Background()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	step := func(_ context.Context, _ agentkit.Syscalls, st scriptState) (scriptState, agentkit.Decision[[]byte], error) {
+		close(entered)
+		<-release
+		return st, agentkit.Continue[[]byte](), nil
+	}
+	k, repo, pid := setupRenew(t, step, nil)
+	proc := claimWithLease(t, repo, pid, lease)
+	out := make(chan agentkit.ClaimOutcome, 1)
+	go func() { out <- k.RunClaimForTest(ctx, proc, agentkit.WithLease(lease)) }()
+	<-entered
+	gt.NoError(t, k.Cancel(ctx, pid, "stop"))
+	n := repo.calls.Load()
+	for deadline := time.Now().Add(5 * time.Second); repo.calls.Load() < n+2 && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	close(release)
+	gt.Value(t, <-out).Equal(agentkit.ClaimFinished)
+	p := mustGet(t, repo, pid)
+	gt.Value(t, p.Status).Equal(agentkit.ProcessCancelled)
+	gt.Value(t, p.CancelReason).Equal("stop")
+}
+
+// However the transition ends, the renewal in flight is cancelled rather than
+// waited out, and none is left behind.
+func TestRenewalStopsWithTheTransition(t *testing.T) {
+	const lease = 30 * time.Second // a renewal attempt would hold the commit for 10s.
+	type testCase struct {
+		end  func() (agentkit.Decision[[]byte], error)
+		want agentkit.ClaimOutcome
+	}
+	runTest := func(tc testCase) func(t *testing.T) {
+		return func(t *testing.T) {
+			t.Parallel()
+			inFlight := make(chan struct{})
+			step := func(_ context.Context, _ agentkit.Syscalls, st scriptState) (scriptState, agentkit.Decision[[]byte], error) {
+				<-inFlight
+				d, err := tc.end()
+				return st, d, err
+			}
+			k, repo, pid := setupRenew(t, step, func(ctx context.Context, _ int64) error {
+				close(inFlight)
+				<-ctx.Done()
+				return ctx.Err()
+			})
+			// Nearly expired, so the first renewal is due at once.
+			proc := claimWithLease(t, repo, pid, time.Second)
+			start := time.Now()
+			gt.Value(t, k.RunClaimForTest(context.Background(), proc, agentkit.WithLease(lease))).Equal(tc.want)
+			gt.Number(t, time.Since(start)).Less(5 * time.Second)
+			gt.Value(t, repo.active.Load()).Equal(int64(0))
+			gt.Value(t, repo.calls.Load()).Equal(int64(1))
+		}
+	}
+	t.Run("success", runTest(testCase{want: agentkit.ClaimFinished, end: func() (agentkit.Decision[[]byte], error) {
+		return agentkit.Done([]byte("done")), nil
+	}}))
+	t.Run("failure", runTest(testCase{want: agentkit.ClaimRequeued, end: func() (agentkit.Decision[[]byte], error) {
+		return agentkit.Decision[[]byte]{}, gollemErr("boom")
+	}}))
+	t.Run("panic", runTest(testCase{want: agentkit.ClaimRequeued, end: func() (agentkit.Decision[[]byte], error) {
+		panic("boom")
+	}}))
+}
+
+func TestStepTimeoutDefault(t *testing.T) {
+	gt.Value(t, agentkit.StepTimeoutForTest()).Equal(30 * time.Minute)
+	gt.Value(t, agentkit.StepTimeoutForTest(agentkit.WithStepTimeout(0))).Equal(30 * time.Minute)
+	gt.Value(t, agentkit.StepTimeoutForTest(agentkit.WithStepTimeout(-1))).Equal(30 * time.Minute)
+	gt.Value(t, agentkit.StepTimeoutForTest(agentkit.WithLease(time.Hour))).Equal(time.Hour)
+	// An explicit value stands, shorter than the lease or not.
+	gt.Value(t, agentkit.StepTimeoutForTest(agentkit.WithStepTimeout(time.Second))).Equal(time.Second)
+}
+
+// A Step that honours its context spends a step attempt per timeout.
+func TestStepTimeoutChargesAStepAttempt(t *testing.T) {
+	t.Parallel()
+	var runs atomic.Int64
+	k, repo, pid := setupRenew(t, stepFor(time.Hour, &runs), nil)
+	p := serveUntil(t, k, repo, pid, 10*time.Second, isTerminal,
+		agentkit.WithStepTimeout(20*time.Millisecond), agentkit.WithMaxStepAttempts(1))
+	gt.Value(t, p.Failure.Code).Equal(agentkit.FailureRetryExhausted)
+	gt.String(t, p.Failure.Message).Contains("step timeout exceeded")
+	gt.Value(t, runs.Load()).Equal(int64(2))
+	gt.Value(t, p.UncleanReclaims).Equal(0)
+}
+
+// A Step that ignores its context is still taken over, so the Process ends and
+// a Cancel lands.
+func TestUnresponsiveStepIsTakenOver(t *testing.T) {
+	const lease = 150 * time.Millisecond
+	type testCase struct {
+		cancel bool
+		runs   int64
+		check  func(t *testing.T, p *agentkit.Process)
+	}
+	runTest := func(tc testCase) func(t *testing.T) {
+		return func(t *testing.T) {
+			t.Parallel()
+			var runs atomic.Int64
+			entered := make(chan struct{}, 8)
+			release := make(chan struct{})
+			step := func(_ context.Context, _ agentkit.Syscalls, st scriptState) (scriptState, agentkit.Decision[[]byte], error) {
+				runs.Add(1)
+				entered <- struct{}{}
+				<-release
+				return st, agentkit.Done([]byte("late")), nil
+			}
+			k, repo, pid := setupRenew(t, step, nil)
+			ctx, stop := context.WithCancel(context.Background())
+			served := make(chan struct{})
+			go func() {
+				defer close(served)
+				_ = k.Serve(ctx, agentkit.WithLease(lease), agentkit.WithStepTimeout(lease),
+					agentkit.WithPollInterval(2*time.Millisecond), agentkit.WithPollConcurrency(4),
+					agentkit.WithMaxUncleanReclaims(1))
+			}()
+			// Serve cannot return while a Step is stuck, so release it first.
+			defer func() { stop(); close(release); <-served }()
+			<-entered
+			if tc.cancel {
+				gt.NoError(t, k.Cancel(ctx, pid, "stop"))
+			}
+			var p *agentkit.Process
+			for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+				if p = mustGet(t, repo, pid); p.Status.Terminal() {
+					break
+				}
+			}
+			tc.check(t, p)
+			gt.Value(t, runs.Load()).Equal(tc.runs)
+		}
+	}
+	t.Run("until the unclean reclaim bound", runTest(testCase{runs: 2, check: func(t *testing.T, p *agentkit.Process) {
+		gt.Value(t, p.Status).Equal(agentkit.ProcessFailed)
+		gt.Value(t, p.Failure.Code).Equal(agentkit.FailureUncleanReclaim)
+	}}))
+	t.Run("and a cancel finalizes it", runTest(testCase{cancel: true, runs: 1, check: func(t *testing.T, p *agentkit.Process) {
+		gt.Value(t, p.Status).Equal(agentkit.ProcessCancelled)
+	}}))
+}
+
+// A Step that completes past the timeout has already paid for its effects, so
+// its result is committed as long as nobody has taken over.
+func TestLateStepIsCommittedWhileTheLeaseHolds(t *testing.T) {
+	t.Parallel()
+	step := func(ctx context.Context, _ agentkit.Syscalls, st scriptState) (scriptState, agentkit.Decision[[]byte], error) {
+		<-ctx.Done()
+		return st, agentkit.Done([]byte("late")), nil
+	}
+	k, repo, pid := setupRenew(t, step, nil)
+	proc := claimWithLease(t, repo, pid, time.Hour)
+	gt.Value(t, k.RunClaimForTest(context.Background(), proc,
+		agentkit.WithLease(time.Hour), agentkit.WithStepTimeout(10*time.Millisecond))).Equal(agentkit.ClaimFinished)
+	p := mustGet(t, repo, pid)
+	gt.Value(t, p.Status).Equal(agentkit.ProcessSucceeded)
+	gt.Value(t, string(p.Output)).Equal("late")
+}
