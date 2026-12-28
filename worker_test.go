@@ -4688,7 +4688,7 @@ func TestRenewalStopsWithTheTransition(t *testing.T) {
 			proc := claimWithLease(t, repo, pid, time.Second)
 			start := time.Now()
 			gt.Value(t, k.RunClaimForTest(context.Background(), proc, agentkit.WithLease(lease))).Equal(tc.want)
-			gt.Number(t, time.Since(start)).Less(5 * time.Second)
+			gt.Bool(t, time.Since(start) < 5*time.Second).True()
 			gt.Value(t, repo.active.Load()).Equal(int64(0))
 			gt.Value(t, repo.calls.Load()).Equal(int64(1))
 		}
@@ -4796,4 +4796,54 @@ func TestLateStepIsCommittedWhileTheLeaseHolds(t *testing.T) {
 	p := mustGet(t, repo, pid)
 	gt.Value(t, p.Status).Equal(agentkit.ProcessSucceeded)
 	gt.Value(t, string(p.Output)).Equal("late")
+}
+
+// An OnCommit callback may use the ctx its middleware was given, on both the
+// ordinary and the terminal commit path. The ctx is released afterwards.
+func TestOnCommitSeesALiveTransitionContext(t *testing.T) {
+	runTest := func(terminal bool) func(t *testing.T) {
+		return func(t *testing.T) {
+			t.Parallel()
+			var got error
+			var fired int
+			var seen context.Context
+			mw := func(next agentkit.SpawnHandler) agentkit.SpawnHandler {
+				return func(ctx context.Context, req *agentkit.SpawnRequest) (agentkit.ProcessID, error) {
+					id, err := next(ctx, req)
+					if req.OnCommit != nil {
+						req.OnCommit(func(error) { fired, got, seen = fired+1, ctx.Err(), ctx })
+					}
+					return id, err
+				}
+			}
+			reg := agentkit.NewRegistry()
+			child, err := agentkit.Register(reg, "child", 1, &scriptStrategy{step: stepFor(0, new(atomic.Int64))})
+			gt.NoError(t, err)
+			step := func(ctx context.Context, sys agentkit.Syscalls, st scriptState) (scriptState, agentkit.Decision[[]byte], error) {
+				cid, err := child.SpawnChild(ctx, sys, scriptInput{Seed: "c"})
+				if err != nil {
+					return st, agentkit.Decision[[]byte]{}, err
+				}
+				if terminal {
+					return st, agentkit.Done([]byte("done")), nil
+				}
+				return st, agentkit.Suspend[[]byte](agentkit.WaitChildren("c", cid)), nil
+			}
+			main, err := agentkit.Register(reg, "main", 1, &scriptStrategy{step: step})
+			gt.NoError(t, err)
+			repo := memory.New()
+			model, _ := mockLLM(textResponse("x"))
+			k, err := agentkit.New(repo, model, reg, agentkit.WithSpawnMiddleware(mw))
+			gt.NoError(t, err)
+			pid, err := main.Spawn(context.Background(), k, scriptInput{Seed: "s"})
+			gt.NoError(t, err)
+
+			k.RunClaimForTest(context.Background(), claimWithLease(t, repo, pid, time.Minute))
+			gt.Value(t, fired).Equal(1)
+			gt.NoError(t, got)
+			gt.Error(t, seen.Err())
+		}
+	}
+	t.Run("suspend", runTest(false))
+	t.Run("terminal", runTest(true))
 }

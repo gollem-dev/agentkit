@@ -99,7 +99,16 @@ it under 100-way concurrency.
 
 The reachable variant is: worker A's lease expires while it is still alive,
 worker B claims, and A then tries to commit. A's `Rev` is stale, `Apply`
-conflicts, A compares lease tokens, sees B's, and abandons.
+conflicts, A compares lease tokens, sees B's, and abandons. A renews its lease
+while a transition runs, so this takes a pause, a store outage, slow work outside
+the transition, or a `Step` past its timeout. If A is still renewing when B
+claims, its next renewal finds out first and cancels the transition
+([ADR-0022](../adr/0022-a-running-transition-renews-its-lease.md)).
+
+A renewal does not advance `Rev`, so `Rev` does not settle the race between A
+renewing an expired lease and B claiming it. The store does: the contract makes
+the two linearizable, so either B finds nothing to claim or A's renewal gets
+`ErrConflict`.
 
 Eager dispatch claims through the same fence rather than a second one: it
 targets a specific `pending` row with an ordinary `Apply` `Rev` CAS instead of
@@ -230,6 +239,8 @@ The non-negotiable parts:
 - `Apply` is genuinely all-or-nothing across every row and guard in the set.
 - `Rev` CAS is checked before any write, and a violation writes nothing.
 - `ClaimNextProcess` never double-claims and always mints a fresh `LeaseToken`.
+- `RenewLease` moves the expiry without moving `Rev`, and is linearizable with a
+  claim and with `Apply`.
 - `ClaimNextProcess` increments `unclean_reclaims` when — and only when — the row
   it claimed was `running`. That is the store's job because only the atomic claim
   can still see which state the row was in

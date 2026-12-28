@@ -11,7 +11,10 @@ A claim that takes over a Process whose previous claim died mid-transition is an
 That counter is deliberately **not** `StepAttempts`. An error tells a strategy
 how far the previous attempt got; a vanished claim tells it nothing — the
 transition may have run every effect and died before its commit, and a
-lease-expiry reclaim may overlap a predecessor that is still running. Two
+lease-expiry reclaim may overlap a predecessor that is still running. A worker
+renews its lease while a transition runs, so that overlap is left to a worker
+that could not renew, to work outside the transition that outlasted the lease,
+and to a `Step` that outlived its step timeout (ADR-0022). Two
 counters let a caller say "retry errors three times, but never re-run after a
 crash", which one counter cannot express.
 
@@ -122,8 +125,9 @@ first.
 
 `FailureUncleanReclaim` is a separate code because the two failures need
 different responses: `retry_exhausted` says a strategy kept erroring and someone
-should read its code, while `unclean_reclaim` says workers keep dying and
-someone should look at the workers.
+should read its code, while `unclean_reclaim` says workers keep dying, or a
+`Step` keeps ignoring its expired context, and someone should look at the workers
+and at what that `Step` was calling.
 
 `AttemptInfo.Errors` counts attempts in which `Step` itself failed. A fault
 before `Step` — a `ToolFactory` that could not build the tools, say — requeues
@@ -221,3 +225,4 @@ an attempt.
 |---|---|
 | 2026-07-21 | Initial record. |
 | 2026-09-10 | Stated the settle invariant explicitly and recorded the two mechanisms that carry it: `settleCtx` detaching every row-settling read and write from the claim's cancellation (`WithSettleTimeout`, default 5s), and resolving an unknown commit outcome from the row. A cancelled claim now charges neither counter. Prompted by a rolling update in which a cancelled `Serve` context left claimed rows `running` for a full lease. |
+| 2026-12-28 | A running transition now renews its lease (ADR-0022), so a slow transition on a live worker is no longer counted here. A `Step` that never returns still is, once its step timeout stops the renewal. |

@@ -259,15 +259,65 @@ An application that only submits work simply never calls `Serve`.
 
 ### Sizing the lease
 
-A lease is **not** a timeout on a transition. Nothing is cancelled when it
-expires; it only marks the point from which another worker may assume this one
-died. So a lease that is too short does not fail — it lets a second worker start
-the same transition again, LLM call and tool calls included.
+A lease is **not** a timeout on a transition. It marks the point from which
+another worker may assume this one died. A worker keeps renewing it, every third
+of the lease while a transition runs and again on every commit, so a slow LLM
+call does not need a long one.
 
-Size it against **the slowest single transition** — one `Generate` plus that
-round's tool calls — not against the whole run. The lease is renewed on every
-commit, so a claim running sixteen transitions never needs a lease covering all
-sixteen. Nothing extends it while `Step` is executing, so leave margin.
+Size it against **how soon a crashed worker's Processes should be picked up**, and
+leave room for a pause in the worker or the store: a worker that cannot renew for
+a whole lease can be taken over, and the transition runs a second time, LLM call
+and tool calls included.
+
+Building the tools is not covered. A `ToolFactory` that takes longer than the
+lease can be taken over too.
+
+### Bounding one transition
+
+`WithStepTimeout` is the ceiling on a single transition, 30 minutes by default (or
+the lease, if that is longer). It exists for the call that never comes back: when
+it is reached, the transition's context expires and the lease stops being renewed.
+
+The default is not a measured duration. It covers three attempts of ten minutes,
+which is what gollem's Vertex AI Claude client lets one `Generate` spend by
+default.
+
+> **Upgrading from v0.4.x.** Transitions had no time limit before. One longer than
+> 30 minutes completed as long as no other worker or poll loop was free to take it
+> over; now its context expires at 30 minutes. If yours can run longer, set
+> `WithStepTimeout` to a larger value. No value means "unlimited".
+>
+> A custom `Repository` also has to implement `RenewLease`, and its claim may need
+> a stricter condition: see
+> [persistence.md](persistence.md#renewal-does-not-move-rev).
+
+- A `Step` that returns an error because its `ctx` expired is retried, up to
+  `WithMaxStepAttempts`.
+- A `Step` that ignores its `ctx` can be taken over when the lease lapses, up to
+  `WithMaxUncleanReclaims`. The stuck goroutine is not stopped: it keeps its
+  `WithMaxConcurrent` slot, and `Serve` cannot return until it ends.
+- A `Step` that completes anyway is committed, and neither bound is charged.
+  `strategy/simple` does this when a **tool** hits the timeout: every tool error,
+  this one included, is handed to the model as that call's result. Tools later in
+  the same round are called with an expired `ctx`. A deadline per tool call, as
+  below, keeps one slow tool from using up the time of the others.
+
+Raise it if a transition can legitimately take longer. To give up on a single call
+sooner, set a deadline where the call is made, with `WithGenerateMiddleware` or
+`WithToolCallMiddleware`:
+
+```go
+func(next agentkit.GenerateHandler) agentkit.GenerateHandler {
+    return func(ctx context.Context, req *agentkit.GenerateRequest) (*agentkit.GenerateResult, error) {
+        ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+        defer cancel()
+        return next(ctx, req)
+    }
+}
+```
+
+The reasoning is in
+[ADR-0022](adr/0022-a-running-transition-renews-its-lease.md).
 
 ### The two retry bounds
 
@@ -276,7 +326,7 @@ They look similar and mean different things:
 | Option | Bounds | Says |
 |---|---|---|
 | `WithMaxStepAttempts` | attempts that returned an **error** | the strategy keeps failing — read its code |
-| `WithMaxUncleanReclaims` | claims that **died mid-transition** | workers keep dying — look at the workers |
+| `WithMaxUncleanReclaims` | claims that **died mid-transition**, or never returned from it | workers keep dying, or a `Step` ignores its `ctx` — look at the workers and at what they were calling |
 
 They are separate because an error tells you how far the last attempt got, while
 a vanished claim tells you nothing: it may have completed every side effect and

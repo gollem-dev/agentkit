@@ -80,6 +80,10 @@ type Repository interface {
 	//
 	// An expired lease is still renewable. While the token matches, nobody has
 	// taken the row over.
+	//
+	// It must return promptly once ctx ends, and so must GetProcess, which follows a
+	// refused renewal: the worker waits for a renewal in flight before it commits
+	// the transition.
 	RenewLease(ctx context.Context, pid ProcessID, leaseToken string, leaseUntil time.Time) error
 
 	// ListAwaits returns all awaits of a Process.

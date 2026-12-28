@@ -172,10 +172,21 @@ const defaultSettleTimeout = 5 * time.Second
 // Step that honours its context returns an error and is retried under
 // WithMaxStepAttempts. The lease also stops being renewed, so a Step that ignores
 // its context is taken over when the lease lapses, under WithMaxUncleanReclaims.
-// A Step that completes anyway is committed as long as nobody has taken over.
+// A Step that completes anyway is committed as long as nobody has taken over, and
+// charges neither counter. That includes a strategy that records a timed-out tool
+// call as a result for the model and carries on, as strategy/simple does.
 //
-// It is a ceiling for the abnormal case, not an estimate of how long a model
-// takes. To give up on one call sooner, set a deadline on the ctx in a
+// The default is a ceiling for the abnormal case, not a measured duration: it
+// covers three attempts of ten minutes, which is what gollem's Vertex AI Claude
+// client lets a single Generate spend by default. It is raised to the lease when
+// that is longer, so a lease sized for long transitions does not get cut short.
+//
+// Compatibility: before this option existed nothing bounded a transition, and one
+// longer than 30 minutes completed if no other worker was free to take it over.
+// Its context now expires at the default. Set a larger value if a transition can
+// legitimately run longer; there is no value that means unlimited.
+//
+// To give up on one call sooner, set a deadline on the ctx in a
 // GenerateMiddleware or a ToolCallMiddleware.
 //
 // It cannot stop a goroutine: a Step that never returns keeps its concurrency
@@ -969,16 +980,25 @@ var errLeaseLost = goerr.New("lease lost while the transition was running")
 // lease still holds (ADR-0022).
 func (k *Kernel) runLeased(ctx context.Context, cfg serveConfig, sys *syscalls, b StrategyBinding, proc *Process) (raw []byte, dec decision, err error) {
 	renewal := k.startRenewal(ctx, cfg, proc)
+	stepCtx, cancelStep := context.WithTimeout(renewal.ctx, cfg.stepTimeout) // #nosec G118 -- cancelled by sys.endTransition, after the OnCommit callbacks
+	// Not cancelled on return: the OnCommit callbacks run after the commit and may
+	// use the ctx their middleware was given. notifySpawnDone calls this.
+	sys.endTransition = func() {
+		cancelStep()
+		renewal.cancelCtx()
+	}
 	// Deferred so that a panicking HistoryStore cannot leave the row being renewed
 	// by a claim that has ended. Every write to the row happens after this.
+	returned := false
 	defer func() {
 		if renewal.stop() {
 			err = goerr.Wrap(errLeaseLost, "abandon transition", goerr.V("process", proc.ID))
 		}
+		if !returned { // panicking: the claim ends without notifySpawnDone.
+			sys.endTransition()
+		}
 	}()
 
-	stepCtx, cancel := context.WithTimeout(renewal.ctx, cfg.stepTimeout)
-	defer cancel()
 	raw, dec, err = k.runTransition(stepCtx, sys, b, proc)
 	if err != nil {
 		// ctx is asked too, because a deadline on the Serve context surfaces here
@@ -987,9 +1007,12 @@ func (k *Kernel) runLeased(ctx context.Context, cfg serveConfig, sys *syscalls, 
 			err = goerr.Wrap(err, "step timeout exceeded",
 				goerr.V("process", proc.ID), goerr.V("timeout", cfg.stepTimeout))
 		}
+		returned = true
 		return nil, decision{}, err
 	}
-	if err = sys.saveHistory(renewal.ctx); err != nil {
+	err = sys.saveHistory(renewal.ctx)
+	returned = true
+	if err != nil {
 		return nil, decision{}, err
 	}
 	return raw, dec, nil
@@ -1016,7 +1039,7 @@ type leaseRenewal struct {
 // when the transition never returns.
 func (k *Kernel) startRenewal(ctx context.Context, cfg serveConfig, proc *Process) *leaseRenewal {
 	r := &leaseRenewal{done: make(chan struct{})}
-	r.ctx, r.cancelCtx = context.WithCancel(ctx)
+	r.ctx, r.cancelCtx = context.WithCancel(ctx) // #nosec G118 -- cancelled by sys.endTransition, or on a lost lease
 	loopCtx, stopLoop := context.WithTimeout(context.WithoutCancel(ctx), cfg.stepTimeout)
 	r.stopLoop = stopLoop
 	interval := cfg.lease / 3
@@ -1069,11 +1092,14 @@ func (k *Kernel) startRenewal(ctx context.Context, cfg serveConfig, proc *Proces
 // stop ends the renewal, waits for it, and reports whether the lease was lost. A
 // renewal in flight is cancelled rather than waited out. It may still reach the
 // store afterwards, which is harmless: it does not move Rev, and the store
-// rechecks the token and the status.
+// rechecks the token and the status. The wait relies on the Repository contract
+// that RenewLease and GetProcess return once their context ends.
+//
+// ctx is left alive; the caller releases it when the transition's outcome has been
+// delivered.
 func (r *leaseRenewal) stop() bool {
 	r.stopLoop()
 	<-r.done
-	r.cancelCtx()
 	return r.lost
 }
 

@@ -88,12 +88,43 @@ the contract against a shared store.
    written once at `Spawn` and never changed, and dropping it is just as silent —
    the Process starts from an empty conversation instead of the transcript it was
    supposed to continue.
+9. **`RenewLease` writes `lease_until` and nothing else**, not even `Rev`, and
+   only on a `running` row that still names the caller's `LeaseToken`, expired or
+   not. Anything else is `ErrConflict`; an absent row is `ErrProcessNotFound`. The
+   worker calls it while a transition runs, so a slow LLM call is not mistaken for
+   a dead worker
+   ([ADR-0022](adr/0022-a-running-transition-renews-its-lease.md)). It must return
+   promptly once its context ends, because the worker waits for a renewal in
+   flight before it commits. `repotest` does not check this part.
 
 Every one of these carries weight. The `Rev` CAS is what stops a worker whose
 lease expired from clobbering its successor; the guards are what make the
 `WaitChildren` check-then-act atomic; the fresh lease token is what lets a worker
 tell "I still own this claim" from "someone took it"
 ([design/consistency-model.md](design/consistency-model.md)).
+
+### Renewal does not move `Rev`
+
+A `Rev` comparison cannot see a renewal. A claim that selects an expired row and
+then writes it on a matching `Rev` will take over a lease that was renewed in
+between. Repeat the eligibility condition in the write, or lock the row:
+
+```sql
+UPDATE processes SET lease_token = $1, lease_until = $2, rev = rev + 1, ...
+ WHERE id = $3 AND rev = $4
+   AND (status <> 'running' OR lease_until IS NULL OR lease_until < $5)
+```
+
+The renewal itself is a single conditional update. A store that can only write
+whole rows needs a transaction around the read and the write, or the renewal will
+undo a `Cancel` that landed between them:
+
+```sql
+UPDATE processes SET lease_until = $1
+ WHERE id = $2 AND lease_token = $3 AND status = 'running'
+```
+
+These statements are illustrations and have not been run against a database.
 
 ## Verify with repotest
 
@@ -127,6 +158,8 @@ The factory must return a fresh, empty repository each call. The suite covers:
 - `InheritedHistory` round-tripping through `Apply`, surviving a later
   transition unchanged, and not aliasing stored state on read
 - no double-claim, with 100 processes and 100 concurrent claimers
+- `RenewLease` changing the expiry alone, accepting an expired lease, refusing a
+  row it does not hold, and racing a claim and an `Apply` without losing either
 - deep-copy-on-read for processes, awaits and events
 
 **Run it.** A store that passes it satisfies the kernel's assumptions; one that

@@ -159,6 +159,11 @@ before it settles is the ordinary crash case: the row's lease lapses and the
 next claim counts an unclean reclaim
 ([ADR-0015](adr/0015-unclean-reclaims-are-counted-and-bounded.md)).
 
+A transition that ignores the cancellation holds `Serve` open, and keeps its lease
+renewed, until it returns or `WithStepTimeout` passes
+([ADR-0022](adr/0022-a-running-transition-renews-its-lease.md)). If your host
+kills the process first, the lease lapses and another instance takes over.
+
 What a cancellation does *not* do is unwind the interrupted transition. Its LLM
 and tool calls already happened, and the next claim re-runs `Step` from the last
 committed state — the at-least-once model above, unchanged.
